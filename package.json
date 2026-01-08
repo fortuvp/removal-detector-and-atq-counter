@@ -1,0 +1,23 @@
+{
+  "name": "absent-detector",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "tsx src/index.ts",
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc",
+    "lint": "echo \"no lint configured\""
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "graphql-request": "^7.1.0",
+    "yargs": "^17.7.2"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.0",
+    "@types/yargs": "^17.0.34",
+    "tsx": "^4.16.2",
+    "typescript": "^5.6.3"
+  }
+}
