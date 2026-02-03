@@ -89,7 +89,7 @@ type ProcessedRow = {
   registry: string;
   chain: string;
   addressTagged: string;
-  registeredAt: string;
+  removedAt: string;
   txCount: string;
   rewardAmount: string;
 };
@@ -225,6 +225,28 @@ function parseCaip(value: string): { namespace: string; chainId?: string; addres
 
 const metadataCache = new Map<string, any>();
 
+// Rate limiter for IPFS requests to avoid 429 errors
+class RateLimiter {
+  private lastRequestTime = 0;
+  private minIntervalMs: number;
+
+  constructor(requestsPerSecond: number) {
+    this.minIntervalMs = 1000 / requestsPerSecond;
+  }
+
+  async throttle(): Promise<void> {
+    const now = Date.now();
+    const timeSinceLastRequest = now - this.lastRequestTime;
+    if (timeSinceLastRequest < this.minIntervalMs) {
+      const delayMs = this.minIntervalMs - timeSinceLastRequest;
+      await sleep(delayMs);
+    }
+    this.lastRequestTime = Date.now();
+  }
+}
+
+const ipfsRateLimiter = new RateLimiter(5); // 5 requests per second
+
 function normalizeIpfsPath(uri: string): { cacheKey: string; url: string } | null {
   const trimmed = uri.trim();
   if (!trimmed) return null;
@@ -252,14 +274,18 @@ function normalizeIpfsPath(uri: string): { cacheKey: string; url: string } | nul
   return { cacheKey, url };
 }
 
-function fetchJson(url: string, redirectCount = 0): Promise<any> {
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function fetchJson(url: string, redirectCount = 0, retryCount = 0): Promise<any> {
   if (redirectCount > 5) {
     return Promise.reject(new Error(`Too many redirects while fetching ${url}`));
   }
 
   return new Promise((resolve, reject) => {
     https
-      .get(url, (res) => {
+      .get(url, { timeout: 30000 }, (res) => {
         if (!res.statusCode) {
           reject(new Error('No status code returned from request.'));
           res.resume();
@@ -269,7 +295,18 @@ function fetchJson(url: string, redirectCount = 0): Promise<any> {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
           const redirectUrl = new URL(res.headers.location, url).toString();
           res.resume();
-          fetchJson(redirectUrl, redirectCount + 1).then(resolve).catch(reject);
+          fetchJson(redirectUrl, redirectCount + 1, retryCount).then(resolve).catch(reject);
+          return;
+        }
+
+        // Handle rate limiting with retry
+        if (res.statusCode === 429 && retryCount < 3) {
+          res.resume();
+          const delay = Math.pow(2, retryCount) * 1000 + Math.random() * 1000;
+          console.warn(`Rate limited (429) for ${url}, retrying in ${Math.round(delay)}ms...`);
+          sleep(delay).then(() => {
+            fetchJson(url, redirectCount, retryCount + 1).then(resolve).catch(reject);
+          });
           return;
         }
 
@@ -292,7 +329,20 @@ function fetchJson(url: string, redirectCount = 0): Promise<any> {
           }
         });
       })
-      .on('error', reject);
+      .on('error', (err) => {
+        if (retryCount < 3) {
+          const delay = Math.pow(2, retryCount) * 1000 + Math.random() * 1000;
+          console.warn(`Network error for ${url}, retrying in ${Math.round(delay)}ms...`);
+          sleep(delay).then(() => {
+            fetchJson(url, redirectCount, retryCount + 1).then(resolve).catch(reject);
+          });
+        } else {
+          reject(err);
+        }
+      })
+      .on('timeout', () => {
+        reject(new Error(`Request timeout for ${url}`));
+      });
   });
 }
 
@@ -318,6 +368,7 @@ async function loadItemMetadata(dataUri: string | null | undefined): Promise<any
   }
 
   try {
+    await ipfsRateLimiter.throttle();
     const json = await fetchJson(normalized.url);
     metadataCache.set(normalized.cacheKey, json);
     return json;
@@ -479,7 +530,7 @@ function toCsvRow(row: ProcessedRow): string {
     row.registry,
     row.chain,
     row.addressTagged,
-    row.registeredAt,
+    row.removedAt,
     row.txCount,
     row.rewardAmount
   ].map(csvEscape).join(',');
@@ -843,19 +894,23 @@ async function processItem(
     ?? contractInfo?.chainLabel
     ?? registryEntry.defaultChain
     ?? (contractInfo?.chainId ? `Chain ${contractInfo.chainId}` : '');
-  const registeredAt = registrationRequest ? timestampToIso(registrationRequest.submissionTime) : '';
+  // Use the removal date (the one used for filtering) instead of registration date
+  const removedAt = timestampToIso(timeCandidate);
 
   const row: ProcessedRow = {
     submitter,
     registry: registryEntry.label,
     chain,
     addressTagged,
-    registeredAt,
+    removedAt,
     txCount: 'N/A',
     rewardAmount: 'N/A'
   };
 
-  const contractKey = (addressTagged || item.itemID).toLowerCase();
+  // Include chain in the contract key to avoid deduplicating addresses on different chains
+  const contractKey = addressTagged
+    ? `${addressTagged.toLowerCase()}|${(chain || 'unknown').toLowerCase()}`
+    : item.itemID.toLowerCase();
 
   return {
     row,
@@ -997,7 +1052,7 @@ async function main() {
     'Registry',
     'Chain',
     'Address tagged',
-    'Registered at',
+    'Removed at',
     'Tx count',
     'Reward amount'
   ].join(',');
