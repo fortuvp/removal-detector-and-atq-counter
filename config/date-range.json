@@ -1,5 +1,5 @@
 {
-  "start": "2025-12-01",
-  "end": "2025-12-31",
-  "timefield": "submission"
+  "start": "2026-01-01",
+  "end": "2026-01-31",
+  "timefield": "resolution"
 }
